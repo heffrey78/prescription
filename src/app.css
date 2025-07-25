@@ -1,0 +1,132 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* SvelteUX theme variables */
+:root {
+  --sui-primary-50: #eff6ff;
+  --sui-primary-100: #dbeafe;
+  --sui-primary-200: #bfdbfe;
+  --sui-primary-300: #93c5fd;
+  --sui-primary-400: #60a5fa;
+  --sui-primary-500: #3b82f6;
+  --sui-primary-600: #2563eb;
+  --sui-primary-700: #1d4ed8;
+  --sui-primary-800: #1e40af;
+  --sui-primary-900: #1e3a8a;
+  --sui-primary-950: #172554;
+
+  --sui-surface-50: #f8fafc;
+  --sui-surface-100: #f1f5f9;
+  --sui-surface-200: #e2e8f0;
+  --sui-surface-300: #cbd5e1;
+  --sui-surface-400: #94a3b8;
+  --sui-surface-500: #64748b;
+  --sui-surface-600: #475569;
+  --sui-surface-700: #334155;
+  --sui-surface-800: #1e293b;
+  --sui-surface-900: #0f172a;
+  --sui-surface-950: #020617;
+}
+
+.dark {
+  --sui-primary-50: #172554;
+  --sui-primary-100: #1e3a8a;
+  --sui-primary-200: #1e40af;
+  --sui-primary-300: #1d4ed8;
+  --sui-primary-400: #2563eb;
+  --sui-primary-500: #3b82f6;
+  --sui-primary-600: #60a5fa;
+  --sui-primary-700: #93c5fd;
+  --sui-primary-800: #bfdbfe;
+  --sui-primary-900: #dbeafe;
+  --sui-primary-950: #eff6ff;
+
+  --sui-surface-50: #020617;
+  --sui-surface-100: #0f172a;
+  --sui-surface-200: #1e293b;
+  --sui-surface-300: #334155;
+  --sui-surface-400: #475569;
+  --sui-surface-500: #64748b;
+  --sui-surface-600: #94a3b8;
+  --sui-surface-700: #cbd5e1;
+  --sui-surface-800: #e2e8f0;
+  --sui-surface-900: #f1f5f9;
+  --sui-surface-950: #f8fafc;
+}
+
+/* Base styles */
+body {
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+  line-height: 1.6;
+  @apply bg-surface-50 text-surface-900 dark:bg-surface-900 dark:text-surface-50;
+  transition: background-color 0.2s ease, color 0.2s ease;
+}
+
+@layer components {
+  /* Custom component styles */
+  .prose {
+    @apply max-w-none;
+  }
+
+  .prose h1, .prose h2, .prose h3, .prose h4, .prose h5, .prose h6 {
+    @apply text-surface-900 dark:text-surface-50;
+  }
+
+  .prose p, .prose li {
+    @apply text-surface-700 dark:text-surface-300;
+  }
+
+  .prose code {
+    @apply bg-surface-100 dark:bg-surface-800 text-surface-800 dark:text-surface-200 px-1 py-0.5 rounded text-sm;
+  }
+
+  .prose pre {
+    @apply bg-surface-100 dark:bg-surface-800 border border-surface-200 dark:border-surface-700;
+  }
+
+  /* Modal and overlay styles */
+  .modal-overlay {
+    backdrop-filter: blur(4px);
+    @apply bg-black/50 dark:bg-black/70;
+  }
+
+  /* Form styles */
+  .form-input {
+    @apply bg-white dark:bg-surface-800 border-surface-300 dark:border-surface-600 text-surface-900 dark:text-surface-100;
+    @apply focus:border-primary-500 focus:ring-primary-500/20;
+  }
+
+  .form-textarea {
+    @apply bg-white dark:bg-surface-800 border-surface-300 dark:border-surface-600 text-surface-900 dark:text-surface-100;
+    @apply focus:border-primary-500 focus:ring-primary-500/20;
+  }
+
+  /* Button styles */
+  .btn-primary {
+    @apply bg-primary-600 hover:bg-primary-700 text-white border-transparent;
+    @apply focus:ring-primary-500/20 disabled:bg-surface-300 disabled:text-surface-500;
+  }
+
+  .btn-secondary {
+    @apply bg-white dark:bg-surface-700 text-surface-900 dark:text-surface-100;
+    @apply border-surface-300 dark:border-surface-600 hover:bg-surface-50 dark:hover:bg-surface-600;
+    @apply focus:ring-primary-500/20;
+  }
+
+  /* Card styles */
+  .card {
+    @apply bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700;
+    @apply shadow-sm hover:shadow-md transition-shadow duration-200;
+  }
+
+  /* Navigation styles */
+  .nav-item {
+    @apply text-surface-600 dark:text-surface-400 hover:text-surface-900 dark:hover:text-surface-100;
+    @apply transition-colors duration-200;
+  }
+
+  .nav-item.active {
+    @apply text-primary-600 dark:text-primary-400;
+  }
+}
