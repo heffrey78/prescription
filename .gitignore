@@ -94,3 +94,6 @@ exports/
 *.db-wal
 *.db-shm
 lifecycle.db*
+
+# Application data directory
+src-tauri/data/

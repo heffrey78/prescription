@@ -50,7 +50,7 @@
       allTags = await invoke('list_tags');
       
       if (entryId) {
-        entryTags = await invoke('get_entry_tags', { entryId });
+        entryTags = await invoke('get_entry_tags', { entryId: entryId });
       }
     } catch (e) {
       error = `Failed to load tags: ${e}`;
@@ -69,7 +69,7 @@
         color: newTagColor
       };
 
-      const createdTag = await invoke('create_tag', { newTag });
+      const createdTag = await invoke('create_tag', { newTag: newTag });
       allTags = [...allTags, createdTag];
       newTagName = '';
       newTagColor = tagColors[0];
@@ -84,7 +84,7 @@
 
     try {
       await invoke('add_tag_to_entry', {
-        entryId,
+        entryId: entryId,
         tagId: tag.id
       });
 
@@ -143,10 +143,10 @@
 </script>
 
 {#if visible}
-  <div class="modal-overlay" role="dialog" on:click={close} on:keydown={handleKeydown}>
+  <div class="modal-overlay" role="dialog" on:click={close} on:keydown={handleKeydown} tabindex="0" aria-labelledby="tag-manager-title">
     <div class="modal" role="document" on:click|stopPropagation on:keydown={() => {}}>
       <div class="modal-header">
-        <h2>Manage Tags</h2>
+        <h2 id="tag-manager-title">Manage Tags</h2>
         <button class="close-button" on:click={close} title="Close (Esc)">
           ×
         </button>

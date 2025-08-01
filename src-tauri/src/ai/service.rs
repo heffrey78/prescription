@@ -4,6 +4,7 @@ use super::{models::*, AIError, AIProvider, OllamaClient};
 use chrono::{DateTime, Utc};
 use std::sync::Arc;
 use tokio::sync::RwLock;
+use rand::Rng;
 
 /// Circuit breaker states
 #[derive(Debug, Clone, PartialEq)]
@@ -11,6 +12,26 @@ pub enum CircuitState {
     Closed,   // Normal operation
     Open,     // Service unavailable
     HalfOpen, // Testing if service is back
+}
+
+/// Retry configuration with exponential backoff
+#[derive(Debug, Clone)]
+pub struct RetryConfig {
+    pub max_retries: u32,
+    pub base_delay_ms: u64,
+    pub max_delay_ms: u64,
+    pub jitter_factor: f64,
+}
+
+impl Default for RetryConfig {
+    fn default() -> Self {
+        Self {
+            max_retries: 3,
+            base_delay_ms: 100,
+            max_delay_ms: 5000,
+            jitter_factor: 0.1,
+        }
+    }
 }
 
 /// Circuit breaker for AI service
@@ -21,6 +42,7 @@ pub struct CircuitBreaker {
     last_failure_time: Option<DateTime<Utc>>,
     failure_threshold: u32,
     recovery_timeout: chrono::Duration,
+    retry_config: RetryConfig,
 }
 
 impl CircuitBreaker {
@@ -31,7 +53,13 @@ impl CircuitBreaker {
             last_failure_time: None,
             failure_threshold,
             recovery_timeout: chrono::Duration::seconds(recovery_timeout_seconds),
+            retry_config: RetryConfig::default(),
         }
+    }
+
+    pub fn with_retry_config(mut self, config: RetryConfig) -> Self {
+        self.retry_config = config;
+        self
     }
 
     pub fn can_execute(&mut self) -> bool {
@@ -71,15 +99,85 @@ impl CircuitBreaker {
     pub fn state(&self) -> &CircuitState {
         &self.state
     }
+
+    /// Calculate delay for exponential backoff with jitter
+    pub fn calculate_backoff_delay(&self, attempt: u32) -> std::time::Duration {
+        let base_delay = self.retry_config.base_delay_ms as f64;
+        let exponential_delay = base_delay * (2.0_f64.powi(attempt as i32));
+        let capped_delay = exponential_delay.min(self.retry_config.max_delay_ms as f64);
+        
+        // Add jitter to prevent thundering herd
+        let mut rng = rand::thread_rng();
+        let jitter = rng.gen_range(-self.retry_config.jitter_factor..=self.retry_config.jitter_factor);
+        let jittered_delay = capped_delay * (1.0 + jitter);
+        
+        std::time::Duration::from_millis(jittered_delay.max(0.0) as u64)
+    }
+
+    /// Execute operation with retries and exponential backoff
+    pub async fn execute_with_retries<T, F, Fut>(&mut self, operation: F) -> Result<T, AIError>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = Result<T, AIError>>,
+    {
+        let mut last_error = None;
+        
+        for attempt in 0..=self.retry_config.max_retries {
+            if !self.can_execute() {
+                return Err(AIError::ServiceUnavailable(
+                    "Circuit breaker is open".to_string()
+                ));
+            }
+
+            match operation().await {
+                Ok(result) => {
+                    self.record_success();
+                    return Ok(result);
+                }
+                Err(error) => {
+                    // Don't retry permanent errors
+                    if error.is_permanent() {
+                        self.record_failure();
+                        return Err(error);
+                    }
+
+                    // Skip retry if error is not retryable
+                    if !error.is_retryable() {
+                        self.record_failure();
+                        return Err(error);
+                    }
+
+                    self.record_failure();
+                    last_error = Some(error.clone());
+                    
+                    // Don't retry on the last attempt
+                    if attempt < self.retry_config.max_retries {
+                        let delay = if let Some(hint) = error.retry_delay_hint() {
+                            std::time::Duration::from_secs(hint)
+                        } else {
+                            self.calculate_backoff_delay(attempt)
+                        };
+                        tokio::time::sleep(delay).await;
+                    }
+                }
+            }
+        }
+        
+        Err(last_error.unwrap_or_else(|| 
+            AIError::ServiceUnavailable("Max retries exceeded".to_string())
+        ))
+    }
 }
 
 /// AI service with resilience patterns
+#[derive(Clone)]
 pub struct AIService {
     provider: Arc<dyn AIProvider + Send + Sync>,
     circuit_breaker: Arc<RwLock<CircuitBreaker>>,
     default_model: Arc<RwLock<Option<String>>>,
     embedding_model: Arc<RwLock<Option<String>>>,
     last_status: Arc<RwLock<AIServiceStatus>>,
+    health_check_interval: std::time::Duration,
 }
 
 impl AIService {
@@ -100,31 +198,36 @@ impl AIService {
                 last_check: Utc::now(),
                 error_message: None,
             })),
+            health_check_interval: std::time::Duration::from_secs(60), // Check every minute
         })
     }
 
-    /// Execute operation with circuit breaker protection
+    /// Start periodic health monitoring
+    pub async fn start_health_monitoring(&self) {
+        let service = self.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(service.health_check_interval);
+            loop {
+                interval.tick().await;
+                if let Err(e) = service.check_health().await {
+                    log::debug!("Periodic health check failed: {}", e);
+                }
+            }
+        });
+    }
+
+    /// Execute operation with circuit breaker protection and retries
     async fn execute_with_circuit_breaker<T, F, Fut>(&self, operation: F) -> Result<T, AIError>
     where
-        F: FnOnce(Arc<dyn AIProvider + Send + Sync>) -> Fut,
+        F: Fn(Arc<dyn AIProvider + Send + Sync>) -> Fut + Copy,
         Fut: std::future::Future<Output = Result<T, AIError>>,
     {
         let mut breaker = self.circuit_breaker.write().await;
         
-        if !breaker.can_execute() {
-            return Err(AIError::ServiceUnavailable(
-                "AI service circuit breaker is open".to_string()
-            ));
-        }
-        drop(breaker);
-
-        let result = operation(self.provider.clone()).await;
-        
-        let mut breaker = self.circuit_breaker.write().await;
-        match &result {
-            Ok(_) => breaker.record_success(),
-            Err(_) => breaker.record_failure(),
-        }
+        let result = breaker.execute_with_retries(|| {
+            let provider = self.provider.clone();
+            operation(provider)
+        }).await;
 
         result
     }
@@ -243,8 +346,24 @@ impl AIService {
         self.circuit_breaker.read().await.state().clone()
     }
 
-    /// Analyze text content (combines multiple AI operations)
-    pub async fn analyze_content(&self, content: &str) -> Result<ContentAnalysis, AIError> {
+    /// Analyze text content with graceful degradation
+    pub async fn analyze_content(&self, content: &str) -> ContentAnalysis {
+        // Always provide basic metrics regardless of AI availability
+        let word_count = content.split_whitespace().count();
+        let character_count = content.chars().count();
+        
+        // Try AI analysis with fallback to basic analysis
+        match self.try_ai_analysis(content).await {
+            Ok(analysis) => analysis,
+            Err(_) => {
+                // Fallback to basic analysis when AI is unavailable
+                self.fallback_content_analysis(content, word_count, character_count)
+            }
+        }
+    }
+
+    /// Attempt AI-powered content analysis
+    async fn try_ai_analysis(&self, content: &str) -> Result<ContentAnalysis, AIError> {
         let messages = vec![
             ChatMessage::system("You are a helpful assistant that analyzes text content. Provide a brief summary, key themes, and suggested tags."),
             ChatMessage::user(format!("Please analyze this text and provide:\n1. A brief summary (2-3 sentences)\n2. Key themes (3-5 themes)\n3. Suggested tags (5-8 tags)\n\nText:\n{}", content))
@@ -264,6 +383,83 @@ impl AIService {
             word_count: content.split_whitespace().count(),
             character_count: content.chars().count(),
         })
+    }
+
+    /// Fallback content analysis when AI is unavailable
+    fn fallback_content_analysis(&self, content: &str, word_count: usize, character_count: usize) -> ContentAnalysis {
+        // Basic text analysis without AI
+        let lines: Vec<&str> = content.lines().collect();
+        let summary = if lines.len() > 2 {
+            format!("{} {}", lines[0], lines[1])
+        } else {
+            content.chars().take(200).collect::<String>()
+        };
+
+        // Extract basic themes from common words
+        let themes = self.extract_basic_themes(content);
+        
+        // Generate basic tags from content
+        let suggested_tags = self.generate_basic_tags(content);
+
+        ContentAnalysis {
+            summary,
+            themes,
+            suggested_tags,
+            embeddings: None, // No embeddings available without AI
+            word_count,
+            character_count,
+        }
+    }
+
+    /// Extract basic themes using simple word frequency
+    fn extract_basic_themes(&self, content: &str) -> Vec<String> {
+        let lowercase_content = content.to_lowercase();
+        let words: Vec<&str> = lowercase_content
+            .split_whitespace()
+            .filter(|word| word.len() > 4) // Filter short words
+            .collect();
+
+        let mut word_counts = std::collections::HashMap::new();
+        for word in words {
+            *word_counts.entry(word).or_insert(0) += 1;
+        }
+
+        let mut sorted_words: Vec<_> = word_counts.into_iter().collect();
+        sorted_words.sort_by(|a, b| b.1.cmp(&a.1));
+
+        sorted_words
+            .into_iter()
+            .take(5)
+            .map(|(word, _)| word.to_string())
+            .collect()
+    }
+
+    /// Generate basic tags from content structure
+    fn generate_basic_tags(&self, content: &str) -> Vec<String> {
+        let mut tags = Vec::new();
+        
+        // Add length-based tags
+        let word_count = content.split_whitespace().count();
+        if word_count < 50 {
+            tags.push("short".to_string());
+        } else if word_count > 500 {
+            tags.push("long".to_string());
+        }
+
+        // Add format-based tags
+        if content.contains("```") {
+            tags.push("code".to_string());
+        }
+        if content.contains("- ") || content.contains("* ") {
+            tags.push("list".to_string());
+        }
+        if content.contains("# ") {
+            tags.push("structured".to_string());
+        }
+
+        tags.extend(vec!["personal".to_string(), "journal".to_string()]);
+        tags.truncate(8);
+        tags
     }
 }
 

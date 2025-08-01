@@ -11,12 +11,14 @@ pub struct Entry {
     pub title: String,
     pub content_path: String,
     pub content_hash: String,
+    pub folder_id: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub word_count: Option<i32>,
     pub character_count: Option<i32>,
     pub is_archived: bool,
     pub is_deleted: bool,
+    pub is_favorite: bool,
 }
 
 /// New entry for creation
@@ -25,6 +27,7 @@ pub struct NewEntry {
     pub title: String,
     pub content_path: String,
     pub content_hash: String,
+    pub folder_id: Option<String>,
     pub word_count: Option<i32>,
     pub character_count: Option<i32>,
 }
@@ -37,12 +40,14 @@ impl NewEntry {
             title: self.title,
             content_path: self.content_path,
             content_hash: self.content_hash,
+            folder_id: self.folder_id,
             created_at: now,
             updated_at: now,
             word_count: self.word_count,
             character_count: self.character_count,
             is_archived: false,
             is_deleted: false,
+            is_favorite: false,
         }
     }
 }
@@ -73,6 +78,36 @@ impl NewTag {
             parent_id: self.parent_id,
             color: self.color.unwrap_or_else(|| "#6b7280".to_string()),
             created_at: Utc::now(),
+        }
+    }
+}
+
+/// Folder model
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct Folder {
+    pub id: String,
+    pub name: String,
+    pub parent_id: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// New folder for creation
+#[derive(Debug, Serialize, Deserialize)]
+pub struct NewFolder {
+    pub name: String,
+    pub parent_id: Option<String>,
+}
+
+impl NewFolder {
+    pub fn into_folder(self) -> Folder {
+        let now = Utc::now();
+        Folder {
+            id: Uuid::new_v4().to_string(),
+            name: self.name,
+            parent_id: self.parent_id,
+            created_at: now,
+            updated_at: now,
         }
     }
 }

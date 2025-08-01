@@ -9,6 +9,9 @@
   import 'carta-md/default.css';
   import '@cartamd/plugin-code/default.css';
   
+  // Markdown editor reference
+  let markdownEditor: MarkdownEditor;
+  
   interface Entry {
     id: string;
     title: string;
@@ -23,14 +26,16 @@
 
   interface NewEntry {
     title: string;
-    content_path: string | null;
-    content_hash: string | null;
+    content_path: string;
+    content_hash: string;
+    folder_id: string | null;
     word_count: number | null;
     character_count: number | null;
   }
 
   export let entry: Entry | null = null;
   export let visible = false;
+  export let folderId: string | null = null;
 
   const dispatch = createEventDispatcher<{
     close: void;
@@ -44,13 +49,15 @@
   let deleting = false;
   let error = '';
   let autoSaveTimeout: NodeJS.Timeout | null = null;
+  let showPreview = false;
 
   // Initialize Carta with DOMPurify sanitization
   const carta = new Carta({
     sanitizer: DOMPurify.sanitize,
     extensions: [
       code({
-        theme: 'github-dark'
+        theme: 'github-dark',
+        languages: ['javascript', 'typescript', 'python', 'rust', 'html', 'css', 'json', 'markdown', 'bash', 'sql']
       })
     ]
   });
@@ -66,8 +73,8 @@
   $: wordCount = content.trim() ? content.trim().split(/\s+/).length : 0;
   $: characterCount = content.length;
 
-  // Auto-save functionality
-  $: if (content && entry) {
+  // Auto-save functionality with transaction safety
+  $: if ((content || title) && entry) {
     triggerAutoSave();
   }
 
@@ -76,7 +83,7 @@
       clearTimeout(autoSaveTimeout);
     }
     autoSaveTimeout = setTimeout(() => {
-      if (entry && content) {
+      if (entry) {
         autoSave();
       }
     }, 2000); // Auto-save after 2 seconds of inactivity
@@ -86,14 +93,27 @@
     if (!entry || saving) return;
     
     try {
-      await invoke('update_entry_content', { 
-        id: entry.id, 
-        content,
-        wordCount,
-        characterCount 
+      const contentHash = content ? generateHash(content) : null;
+      
+      await invoke('schedule_entry_autosave', { 
+        entryId: entry.id,
+        title: title.trim() || null,
+        content: content || null,
+        contentHash: contentHash,
+        wordCount: content ? wordCount : null,
+        characterCount: content ? characterCount : null
       });
     } catch (e) {
-      console.warn('Auto-save failed:', e);
+      console.warn('Auto-save scheduling failed:', e);
+    }
+  }
+
+  // Flush any pending saves before closing or navigating away
+  async function flushPendingSaves() {
+    try {
+      await invoke('flush_pending_saves');
+    } catch (e) {
+      console.warn('Failed to flush pending saves:', e);
     }
   }
 
@@ -104,9 +124,10 @@
     }
     
     try {
-      // In a real implementation, we'd load from the file system
-      // For now, we'll use placeholder content
-      content = `# ${entry.title}\n\nContent for entry ${entry.id}...`;
+      const loadedContent = await invoke('read_entry_content', {
+        contentPath: entry.content_path
+      });
+      content = loadedContent || '';
     } catch (e) {
       console.error('Failed to load content:', e);
       content = '';
@@ -131,9 +152,10 @@
           id: entry.id,
           title: title.trim(),
           contentPath: entry.content_path,
-          contentHash,
-          wordCount,
-          characterCount
+          content: content,
+          contentHash: contentHash,
+          wordCount: wordCount,
+          characterCount: characterCount
         });
 
         if (updated) {
@@ -151,13 +173,17 @@
         // Create new entry
         const newEntry: NewEntry = {
           title: title.trim(),
-          content_path: null, // Would be set after saving content to file
+          content_path: `entries/${Date.now()}_${title.trim().replace(/[^a-zA-Z0-9]/g, '_').toLowerCase()}.md`,
           content_hash: contentHash,
+          folder_id: folderId,
           word_count: wordCount,
           character_count: characterCount
         };
 
-        const createdEntry = await invoke('create_entry', { newEntry });
+        const createdEntry = await invoke('create_entry', {
+          newEntry: newEntry,
+          content: content
+        });
         dispatch('saved', createdEntry);
       }
 
@@ -194,6 +220,9 @@
   }
 
   function close() {
+    // Flush any pending saves before closing
+    flushPendingSaves();
+    
     visible = false;
     title = '';
     content = '';
@@ -219,15 +248,77 @@
     return hash.toString(16);
   }
 
-  // Keyboard shortcuts
+  // Markdown formatting functions
+  function insertFormatting(before: string, after: string = '', placeholder: string = '') {
+    // Get the textarea from the Carta editor
+    const textarea = document.querySelector('.carta-input') as HTMLTextAreaElement;
+    if (!textarea) {
+      // Fallback: insert at end of content
+      content = content + before + placeholder + after;
+      return;
+    }
+    
+    const start = textarea.selectionStart;
+    const end = textarea.selectionEnd;
+    const selectedText = content.substring(start, end);
+    const replacement = selectedText || placeholder;
+    
+    const newText = content.substring(0, start) + before + replacement + after + content.substring(end);
+    content = newText;
+    
+    // Set cursor position
+    setTimeout(() => {
+      const newPosition = start + before.length + replacement.length;
+      textarea.setSelectionRange(newPosition, newPosition);
+      textarea.focus();
+    }, 0);
+  }
+
+  function insertTable() {
+    const tableMarkdown = `\n| Column 1 | Column 2 | Column 3 |\n|----------|----------|----------|\n| Row 1    | Data     | Data     |\n| Row 2    | Data     | Data     |\n\n`;
+    insertFormatting(tableMarkdown);
+  }
+
+  function insertLink() {
+    insertFormatting('[', '](https://)', 'Link text');
+  }
+
+  function insertImage() {
+    insertFormatting('![', '](path/to/image.png)', 'Alt text');
+  }
+
+  function togglePreview() {
+    showPreview = !showPreview;
+  }
+
+  // Enhanced keyboard shortcuts
   function handleKeydown(event: KeyboardEvent) {
     if (event.ctrlKey || event.metaKey) {
-      if (event.key === 's') {
-        event.preventDefault();
-        save();
-      } else if (event.key === 'Escape') {
-        event.preventDefault();
-        close();
+      switch (event.key) {
+        case 's':
+          event.preventDefault();
+          save();
+          break;
+        case 'Escape':
+          event.preventDefault();
+          close();
+          break;
+        case 'b':
+          event.preventDefault();
+          insertFormatting('**', '**', 'bold text');
+          break;
+        case 'i':
+          event.preventDefault();
+          insertFormatting('*', '*', 'italic text');
+          break;
+        case 'k':
+          event.preventDefault();
+          insertLink();
+          break;
+        case 'p':
+          event.preventDefault();
+          togglePreview();
+          break;
       }
     }
   }
@@ -263,8 +354,75 @@
 
         <div class="form-group">
           <label for="content">Content</label>
-          <div class="carta-container">
-            <MarkdownEditor bind:value={content} {carta} />
+          
+          <!-- Formatting Toolbar -->
+          <div class="toolbar">
+            <div class="toolbar-group">
+              <button type="button" class="toolbar-btn" on:click={() => insertFormatting('**', '**', 'bold text')} title="Bold (Ctrl+B)">
+                <strong>B</strong>
+              </button>
+              <button type="button" class="toolbar-btn" on:click={() => insertFormatting('*', '*', 'italic text')} title="Italic (Ctrl+I)">
+                <em>I</em>
+              </button>
+              <button type="button" class="toolbar-btn" on:click={() => insertFormatting('`', '`', 'code')} title="Inline Code">
+                <code>&lt;/&gt;</code>
+              </button>
+            </div>
+            
+            <div class="toolbar-group">
+              <button type="button" class="toolbar-btn" on:click={() => insertFormatting('## ', '', 'Heading')} title="Heading">
+                H2
+              </button>
+              <button type="button" class="toolbar-btn" on:click={() => insertFormatting('- ', '', 'List item')} title="Bullet List">
+                •
+              </button>
+              <button type="button" class="toolbar-btn" on:click={() => insertFormatting('1. ', '', 'List item')} title="Numbered List">
+                1.
+              </button>
+            </div>
+            
+            <div class="toolbar-group">
+              <button type="button" class="toolbar-btn" on:click={insertLink} title="Link (Ctrl+K)">
+                🔗
+              </button>
+              <button type="button" class="toolbar-btn" on:click={insertImage} title="Image">
+                🖼️
+              </button>
+              <button type="button" class="toolbar-btn" on:click={insertTable} title="Table">
+                ⊞
+              </button>
+            </div>
+            
+            <div class="toolbar-group">
+              <button type="button" class="toolbar-btn" on:click={() => insertFormatting('```\n', '\n```', 'code block')} title="Code Block">
+                &#123; &#125;
+              </button>
+              <button type="button" class="toolbar-btn" on:click={() => insertFormatting('> ', '', 'Quote')} title="Quote">
+                ❝
+              </button>
+            </div>
+            
+            <div class="toolbar-group ml-auto">
+              <button type="button" class="toolbar-btn" class:active={showPreview} on:click={togglePreview} title="Toggle Preview (Ctrl+P)">
+                👁️
+              </button>
+            </div>
+          </div>
+          
+          <div class="editor-container" class:split-view={showPreview}>
+            <div class="editor-pane">
+              <div class="carta-container">
+                <MarkdownEditor bind:value={content} {carta} bind:this={markdownEditor} />
+              </div>
+            </div>
+            
+            {#if showPreview}
+              <div class="preview-pane">
+                <div class="preview-content">
+                  {@html DOMPurify.sanitize(carta.render(content))}
+                </div>
+              </div>
+            {/if}
           </div>
         </div>
 
@@ -371,7 +529,8 @@
   }
 
   .form-group input {
-    @apply form-input w-full px-3 py-2 rounded-lg text-base;
+    @apply w-full px-3 py-2 rounded-lg text-base border border-surface-300 dark:border-surface-600;
+    @apply bg-white dark:bg-surface-800 text-surface-900 dark:text-surface-100;
     @apply transition-colors duration-200;
   }
 
@@ -379,8 +538,65 @@
     @apply outline-none ring-2 ring-primary-500/20;
   }
 
+  .toolbar {
+    @apply flex items-center gap-2 p-2 bg-surface-50 dark:bg-surface-700;
+    @apply border border-surface-300 dark:border-surface-600 rounded-t-lg;
+    @apply border-b-0;
+  }
+
+  .toolbar-group {
+    @apply flex items-center gap-1;
+  }
+
+  .toolbar-group.ml-auto {
+    margin-left: auto;
+  }
+
+  .toolbar-btn {
+    @apply px-3 py-1.5 text-sm rounded border-none cursor-pointer;
+    @apply bg-transparent hover:bg-surface-200 dark:hover:bg-surface-600;
+    @apply text-surface-700 dark:text-surface-300;
+    @apply transition-colors duration-150;
+    @apply flex items-center justify-center min-w-[32px];
+  }
+
+  .toolbar-btn:hover {
+    @apply bg-surface-200 dark:bg-surface-600;
+  }
+
+  .toolbar-btn.active {
+    @apply bg-primary-100 dark:bg-primary-900 text-primary-700 dark:text-primary-300;
+  }
+
+  .editor-container {
+    @apply flex;
+  }
+
+  .editor-container.split-view {
+    @apply gap-4;
+  }
+
+  .editor-pane {
+    @apply flex-1;
+  }
+
+  .preview-pane {
+    @apply flex-1 border border-surface-300 dark:border-surface-600 rounded-lg;
+    @apply bg-white dark:bg-surface-800;
+  }
+
+  .preview-content {
+    @apply p-4 prose prose-sm max-w-none;
+    @apply dark:prose-invert;
+  }
+
   .carta-container {
-    @apply min-h-[400px] rounded-lg border border-surface-300 dark:border-surface-600;
+    @apply min-h-[400px] rounded-b-lg border border-surface-300 dark:border-surface-600;
+    @apply border-t-0;
+  }
+
+  .editor-container.split-view .carta-container {
+    @apply rounded-lg border-t border-surface-300 dark:border-surface-600;
   }
 
   /* Carta editor styling */
@@ -434,11 +650,13 @@
   }
 
   .save-button {
-    @apply btn-primary;
+    @apply bg-primary-500 hover:bg-primary-600 text-white;
+    @apply disabled:bg-primary-300 disabled:cursor-not-allowed;
   }
 
   .cancel-button {
-    @apply btn-secondary;
+    @apply bg-surface-200 hover:bg-surface-300 text-surface-700;
+    @apply dark:bg-surface-700 dark:hover:bg-surface-600 dark:text-surface-200;
   }
 
   .delete-button {

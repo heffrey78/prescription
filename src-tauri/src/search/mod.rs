@@ -9,6 +9,10 @@ pub mod fts;
 pub mod vector;
 pub mod orchestrator;
 pub mod ranking;
+pub mod cache;
+pub mod monitoring;
+pub mod background;
+pub mod query_optimizer;
 
 use crate::database::DatabasePool;
 use serde::{Deserialize, Serialize};
@@ -32,7 +36,7 @@ pub struct SearchQuery {
 }
 
 /// Search mode determines how the query is processed
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, Hash)]
 pub enum SearchMode {
     /// Use both FTS and vector search, merge results
     Hybrid,
@@ -180,6 +184,11 @@ pub struct SearchService {
     fts_engine: fts::FtsEngine,
     vector_engine: vector::VectorEngine,
     orchestrator: orchestrator::SearchOrchestrator,
+    search_cache: cache::SearchCache,
+    query_cache: cache::QueryCache,
+    performance_monitor: monitoring::SearchPerformanceMonitor,
+    background_indexing: background::BackgroundIndexingService,
+    query_optimizer: query_optimizer::QueryOptimizer,
 }
 
 impl SearchService {
@@ -189,10 +198,32 @@ impl SearchService {
         let vector_engine = vector::VectorEngine::new(pool.clone()).await?;
         let orchestrator = orchestrator::SearchOrchestrator::new();
         
+        // Initialize caches with default configuration
+        let cache_config = cache::SearchCacheConfig::default();
+        let search_cache = cache::SearchCache::new(cache_config.clone());
+        let query_cache = cache::QueryCache::new(cache_config);
+        
+        // Initialize performance monitoring
+        let monitoring_config = monitoring::MonitoringConfig::default();
+        let performance_monitor = monitoring::SearchPerformanceMonitor::new(monitoring_config);
+        
+        // Initialize background indexing
+        let indexing_config = background::BackgroundIndexingConfig::default();
+        let background_indexing = background::BackgroundIndexingService::new(pool.clone(), indexing_config).await?;
+        
+        // Initialize query optimizer
+        let optimizer_config = query_optimizer::AdaptiveCacheConfig::default();
+        let query_optimizer = query_optimizer::QueryOptimizer::new(optimizer_config);
+        
         Ok(Self {
             fts_engine,
             vector_engine,
             orchestrator,
+            search_cache,
+            query_cache,
+            performance_monitor,
+            background_indexing,
+            query_optimizer,
         })
     }
     
@@ -200,43 +231,111 @@ impl SearchService {
     pub async fn search(&self, query: SearchQuery) -> Result<(Vec<SearchResult>, SearchMetrics), SearchError> {
         let start_time = std::time::Instant::now();
         
+        // Create cache key
+        let cache_key = cache::SearchCacheKey::from_query(&query);
+        
+        // Check cache first
+        if let Some((cached_results, mut cached_metrics)) = self.search_cache.get(&cache_key).await {
+            // Update metrics to show this was from cache
+            cached_metrics.total_time_ms = start_time.elapsed().as_millis() as u64;
+            
+            // Record cache hit in performance monitoring
+            self.performance_monitor.record_search(
+                &query.query,
+                cached_metrics.mode_used.clone(),
+                &cached_metrics,
+                true, // cache hit
+                None,
+            ).await;
+            
+            return Ok((cached_results, cached_metrics));
+        }
+        
         // Determine search mode
         let search_mode = match &query.mode {
-            SearchMode::Auto => self.determine_search_mode(&query.query),
+            SearchMode::Auto => {
+                // Check query cache for suggested mode
+                if let Some(suggested) = self.query_cache.get_suggested_mode(&query.query).await {
+                    suggested
+                } else {
+                    self.determine_search_mode(&query.query)
+                }
+            },
             mode => mode.clone(),
         };
         
         // Execute search based on mode
+        let search_start = std::time::Instant::now();
+        let mut search_error = None;
+        
         let results = match search_mode {
             SearchMode::Hybrid => {
-                self.orchestrator.hybrid_search(
+                match self.orchestrator.hybrid_search(
                     &self.fts_engine,
                     &self.vector_engine,
                     &query
-                ).await?
+                ).await {
+                    Ok(results) => results,
+                    Err(e) => {
+                        search_error = Some(e.to_string());
+                        return Err(e);
+                    }
+                }
             },
             SearchMode::Keywords => {
-                self.fts_engine.search(&query).await?
+                match self.fts_engine.search(&query).await {
+                    Ok(results) => results,
+                    Err(e) => {
+                        search_error = Some(e.to_string());
+                        return Err(e);
+                    }
+                }
             },
             SearchMode::Semantic => {
-                self.vector_engine.search(&query).await?
+                match self.vector_engine.search(&query).await {
+                    Ok(results) => results,
+                    Err(e) => {
+                        search_error = Some(e.to_string());
+                        return Err(e);
+                    }
+                }
             },
             SearchMode::Auto => unreachable!(), // Already resolved above
         };
         
+        let search_time = search_start.elapsed();
         let total_time = start_time.elapsed();
         
-        // Create metrics (placeholder values for now)
+        // Create metrics
         let metrics = SearchMetrics {
             total_time_ms: total_time.as_millis() as u64,
-            fts_time_ms: 0, // Will be populated by individual engines
+            fts_time_ms: 0, // Will be populated by individual engines in future
             vector_time_ms: 0,
             merge_time_ms: 0,
             total_results: results.len() as i32,
             fts_results: 0,
             vector_results: 0,
-            mode_used: search_mode,
+            mode_used: search_mode.clone(),
         };
+        
+        // Record performance metrics
+        self.performance_monitor.record_search(
+            &query.query,
+            search_mode.clone(),
+            &metrics,
+            false, // cache miss
+            search_error,
+        ).await;
+        
+        // Cache the results
+        self.search_cache.put(cache_key, results.clone(), metrics.clone()).await;
+        
+        // Record query performance
+        self.query_cache.record_query(
+            &query.query, 
+            search_mode, 
+            search_time.as_millis() as f32
+        ).await;
         
         Ok((results, metrics))
     }
@@ -261,6 +360,124 @@ impl SearchService {
         }
         
         Ok(facets)
+    }
+    
+    /// Get cache statistics
+    pub async fn get_cache_stats(&self) -> cache::SearchCacheStats {
+        self.search_cache.stats().await
+    }
+    
+    /// Clear search cache
+    pub async fn clear_cache(&self) {
+        self.search_cache.clear().await;
+    }
+    
+    /// Cleanup expired cache entries
+    pub async fn cleanup_cache(&self) -> usize {
+        self.search_cache.cleanup_expired().await
+    }
+    
+    /// Check if search service is healthy
+    pub async fn health_check(&self) -> bool {
+        let cache_healthy = self.search_cache.is_healthy().await;
+        let performance_healthy = self.performance_monitor.is_healthy().await;
+        let indexing_healthy = self.background_indexing.is_healthy().await;
+        cache_healthy && performance_healthy && indexing_healthy
+    }
+    
+    /// Get popular queries for analytics
+    pub async fn get_popular_queries(&self, limit: usize) -> Vec<(String, u64)> {
+        self.query_cache.get_popular_queries(limit).await
+    }
+    
+    /// Get comprehensive performance metrics
+    pub async fn get_performance_metrics(&self) -> monitoring::SearchPerformanceMetrics {
+        let cache_stats = self.get_cache_stats().await;
+        self.performance_monitor.get_metrics(&cache_stats).await
+    }
+    
+    /// Get performance report
+    pub async fn get_performance_report(&self) -> String {
+        let cache_stats = self.get_cache_stats().await;
+        self.performance_monitor.generate_report(&cache_stats).await
+    }
+    
+    /// Get top slow queries for optimization
+    pub async fn get_slow_queries(&self, limit: usize) -> Vec<monitoring::SlowQueryRecord> {
+        self.performance_monitor.get_top_slow_queries(limit).await
+    }
+    
+    /// Aggregate performance statistics
+    pub async fn aggregate_performance_stats(&self) {
+        self.performance_monitor.aggregate_stats().await;
+    }
+    
+    /// Queue entry for background indexing
+    pub async fn queue_entry_indexing(
+        &self,
+        entry_id: String,
+        content: String,
+        title: String,
+        tags: Vec<String>,
+        word_count: Option<i32>,
+    ) -> Result<String, SearchError> {
+        let metadata = background::IndexingMetadata {
+            title,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            tags,
+            word_count,
+            content_hash: None,
+        };
+        
+        self.background_indexing
+            .queue_entry_indexing(entry_id, content, metadata, background::TaskPriority::Normal)
+            .await
+    }
+    
+    /// Queue entry removal from indexes
+    pub async fn queue_entry_removal(&self, entry_id: String) -> Result<String, SearchError> {
+        self.background_indexing
+            .queue_entry_removal(entry_id, background::TaskPriority::High)
+            .await
+    }
+    
+    /// Queue entry update in indexes
+    pub async fn queue_entry_update(
+        &self,
+        entry_id: String,
+        content: String,
+        title: String,
+        tags: Vec<String>,
+        word_count: Option<i32>,
+    ) -> Result<String, SearchError> {
+        let metadata = background::IndexingMetadata {
+            title,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            tags,
+            word_count,
+            content_hash: None,
+        };
+        
+        self.background_indexing
+            .queue_entry_update(entry_id, content, metadata, background::TaskPriority::Normal)
+            .await
+    }
+    
+    /// Get background indexing statistics
+    pub async fn get_indexing_stats(&self) -> background::BackgroundIndexingStats {
+        self.background_indexing.get_stats().await
+    }
+    
+    /// Get indexing task status
+    pub async fn get_task_status(&self, task_id: &str) -> Option<background::TaskStatus> {
+        self.background_indexing.get_task_status(task_id).await
+    }
+    
+    /// Clear indexing queue
+    pub async fn clear_indexing_queue(&self) {
+        self.background_indexing.clear_queue().await;
     }
     
     /// Determine best search mode based on query characteristics

@@ -3,6 +3,7 @@
 use super::{models::*, DatabasePool};
 use sqlx::{Row, QueryBuilder};
 use std::collections::HashMap;
+use serde::{Serialize, Deserialize};
 
 /// Entry operations
 pub struct EntryOps;
@@ -14,18 +15,20 @@ impl EntryOps {
         
         sqlx::query(
             r#"
-            INSERT INTO entries (id, title, content_path, content_hash, created_at, updated_at, word_count, character_count)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO entries (id, title, content_path, content_hash, folder_id, created_at, updated_at, word_count, character_count, is_favorite)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#
         )
         .bind(&entry.id)
         .bind(&entry.title)
         .bind(&entry.content_path)
         .bind(&entry.content_hash)
+        .bind(&entry.folder_id)
         .bind(&entry.created_at)
         .bind(&entry.updated_at)
         .bind(&entry.word_count)
         .bind(&entry.character_count)
+        .bind(&entry.is_favorite)
         .execute(pool)
         .await?;
 
@@ -79,6 +82,7 @@ impl EntryOps {
         title: Option<String>,
         content_path: Option<String>,
         content_hash: Option<String>,
+        folder_id: Option<Option<String>>,
         word_count: Option<i32>,
         character_count: Option<i32>,
     ) -> Result<bool, sqlx::Error> {
@@ -100,6 +104,12 @@ impl EntryOps {
         if let Some(content_hash) = content_hash {
             query.push(", content_hash = ");
             query.push_bind(content_hash);
+            has_updates = true;
+        }
+
+        if let Some(folder_id) = folder_id {
+            query.push(", folder_id = ");
+            query.push_bind(folder_id);
             has_updates = true;
         }
 
@@ -165,7 +175,7 @@ impl EntryOps {
         let entries = sqlx::query_as::<_, Entry>(
             r#"
             SELECT e.* FROM entries e
-            JOIN entries_fts fts ON e.rowid = fts.rowid
+            JOIN entries_fts fts ON e.id = fts.entry_id
             WHERE entries_fts MATCH ? AND e.is_deleted = FALSE
             ORDER BY rank
             LIMIT ? OFFSET ?
@@ -178,6 +188,71 @@ impl EntryOps {
         .await?;
 
         Ok(entries)
+    }
+
+    /// Toggle favorite status of entry
+    pub async fn toggle_favorite(
+        pool: &DatabasePool,
+        id: &str,
+    ) -> Result<bool, sqlx::Error> {
+        let result = sqlx::query(
+            "UPDATE entries SET is_favorite = NOT is_favorite, updated_at = CURRENT_TIMESTAMP WHERE id = ?"
+        )
+        .bind(id)
+        .execute(pool)
+        .await?;
+
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Set favorite status of entry
+    pub async fn set_favorite(
+        pool: &DatabasePool,
+        id: &str,
+        is_favorite: bool,
+    ) -> Result<bool, sqlx::Error> {
+        let result = sqlx::query(
+            "UPDATE entries SET is_favorite = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?"
+        )
+        .bind(is_favorite)
+        .bind(id)
+        .execute(pool)
+        .await?;
+
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Get favorite entries
+    pub async fn get_favorites(
+        pool: &DatabasePool,
+        limit: i32,
+        offset: i32,
+    ) -> Result<Vec<Entry>, sqlx::Error> {
+        let entries = sqlx::query_as::<_, Entry>(
+            r#"
+            SELECT * FROM entries 
+            WHERE is_favorite = TRUE AND is_deleted = FALSE
+            ORDER BY updated_at DESC
+            LIMIT ? OFFSET ?
+            "#
+        )
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(pool)
+        .await?;
+
+        Ok(entries)
+    }
+
+    /// Get count of favorite entries
+    pub async fn get_favorites_count(pool: &DatabasePool) -> Result<i32, sqlx::Error> {
+        let count: (i32,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM entries WHERE is_favorite = TRUE AND is_deleted = FALSE"
+        )
+        .fetch_one(pool)
+        .await?;
+
+        Ok(count.0)
     }
 }
 
@@ -369,4 +444,300 @@ impl MetadataOps {
 
         Ok(metadata)
     }
+}
+
+/// Folder operations
+pub struct FolderOps;
+
+impl FolderOps {
+    /// Create a new folder
+    pub async fn create(pool: &DatabasePool, new_folder: NewFolder) -> Result<Folder, sqlx::Error> {
+        let folder = new_folder.into_folder();
+        
+        sqlx::query(
+            r#"
+            INSERT INTO folders (id, name, parent_id, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            "#
+        )
+        .bind(&folder.id)
+        .bind(&folder.name)
+        .bind(&folder.parent_id)
+        .bind(&folder.created_at)
+        .bind(&folder.updated_at)
+        .execute(pool)
+        .await?;
+
+        Ok(folder)
+    }
+
+    /// Get folder by ID
+    pub async fn get_by_id(pool: &DatabasePool, id: &str) -> Result<Option<Folder>, sqlx::Error> {
+        let folder = sqlx::query_as::<_, Folder>(
+            "SELECT * FROM folders WHERE id = ?"
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await?;
+
+        Ok(folder)
+    }
+
+    /// List all folders
+    pub async fn list(pool: &DatabasePool) -> Result<Vec<Folder>, sqlx::Error> {
+        let folders = sqlx::query_as::<_, Folder>(
+            "SELECT * FROM folders ORDER BY name"
+        )
+        .fetch_all(pool)
+        .await?;
+
+        Ok(folders)
+    }
+
+    /// Get folder tree (hierarchical structure)
+    pub async fn get_tree(pool: &DatabasePool) -> Result<Vec<FolderWithChildren>, sqlx::Error> {
+        // Get all folders
+        let folders = Self::list(pool).await?;
+        
+        // Build hierarchical structure
+        Ok(Self::build_folder_tree(folders))
+    }
+
+    /// Get folders by parent ID
+    pub async fn get_by_parent(pool: &DatabasePool, parent_id: Option<&str>) -> Result<Vec<Folder>, sqlx::Error> {
+        let folders = match parent_id {
+            Some(parent) => {
+                sqlx::query_as::<_, Folder>(
+                    "SELECT * FROM folders WHERE parent_id = ? ORDER BY name"
+                )
+                .bind(parent)
+                .fetch_all(pool)
+                .await?
+            }
+            None => {
+                sqlx::query_as::<_, Folder>(
+                    "SELECT * FROM folders WHERE parent_id IS NULL ORDER BY name"
+                )
+                .fetch_all(pool)
+                .await?
+            }
+        };
+
+        Ok(folders)
+    }
+
+    /// Update folder
+    pub async fn update(
+        pool: &DatabasePool,
+        id: &str,
+        name: Option<String>,
+        parent_id: Option<Option<String>>,
+    ) -> Result<bool, sqlx::Error> {
+        let mut query = QueryBuilder::new("UPDATE folders SET updated_at = CURRENT_TIMESTAMP");
+        let mut has_updates = false;
+
+        if let Some(name) = name {
+            query.push(", name = ");
+            query.push_bind(name);
+            has_updates = true;
+        }
+
+        if let Some(parent_id) = parent_id {
+            query.push(", parent_id = ");
+            query.push_bind(parent_id);
+            has_updates = true;
+        }
+
+        if !has_updates {
+            return Ok(false);
+        }
+
+        query.push(" WHERE id = ");
+        query.push_bind(id);
+
+        let result = query.build().execute(pool).await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Delete folder (and optionally move entries to another folder)
+    pub async fn delete(
+        pool: &DatabasePool,
+        id: &str,
+        move_entries_to: Option<&str>,
+    ) -> Result<bool, sqlx::Error> {
+        // Move entries to new folder or root if specified
+        if let Some(target_folder) = move_entries_to {
+            sqlx::query("UPDATE entries SET folder_id = ? WHERE folder_id = ?")
+                .bind(target_folder)
+                .bind(id)
+                .execute(pool)
+                .await?;
+        } else {
+            sqlx::query("UPDATE entries SET folder_id = NULL WHERE folder_id = ?")
+                .bind(id)
+                .execute(pool)
+                .await?;
+        }
+
+        // Delete the folder (this will cascade to child folders)
+        let result = sqlx::query("DELETE FROM folders WHERE id = ?")
+            .bind(id)
+            .execute(pool)
+            .await?;
+
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Get entries in folder
+    pub async fn get_entries(
+        pool: &DatabasePool,
+        folder_id: Option<&str>,
+        limit: i32,
+        offset: i32,
+        include_archived: bool,
+    ) -> Result<Vec<Entry>, sqlx::Error> {
+        let mut query = QueryBuilder::new("SELECT * FROM entries WHERE is_deleted = FALSE");
+
+        // Filter by folder
+        match folder_id {
+            Some(id) => {
+                query.push(" AND folder_id = ");
+                query.push_bind(id);
+            }
+            None => {
+                query.push(" AND folder_id IS NULL");
+            }
+        }
+
+        if !include_archived {
+            query.push(" AND is_archived = FALSE");
+        }
+
+        query.push(" ORDER BY updated_at DESC LIMIT ");
+        query.push_bind(limit);
+        query.push(" OFFSET ");
+        query.push_bind(offset);
+
+        let entries = query
+            .build_query_as::<Entry>()
+            .fetch_all(pool)
+            .await?;
+
+        Ok(entries)
+    }
+
+    /// Move entry to folder
+    pub async fn move_entry_to_folder(
+        pool: &DatabasePool,
+        entry_id: &str,
+        folder_id: Option<&str>,
+    ) -> Result<bool, sqlx::Error> {
+        let result = sqlx::query(
+            "UPDATE entries SET folder_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?"
+        )
+        .bind(folder_id)
+        .bind(entry_id)
+        .execute(pool)
+        .await?;
+
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Build hierarchical folder structure
+    fn build_folder_tree(folders: Vec<Folder>) -> Vec<FolderWithChildren> {
+        use std::collections::HashMap;
+
+        // Create folder map without removing items during iteration
+        let mut folder_map: HashMap<String, FolderWithChildren> = folders
+            .into_iter()
+            .map(|folder| {
+                let id = folder.id.clone();
+                (id, FolderWithChildren {
+                    folder,
+                    children: Vec::new(),
+                })
+            })
+            .collect();
+
+        // Detect circular references
+        let mut visited = std::collections::HashSet::new();
+        for folder_id in folder_map.keys() {
+            if Self::has_circular_reference(&folder_map, folder_id, &mut visited) {
+                eprintln!("Warning: Circular reference detected in folder tree starting from {}", folder_id);
+                return Vec::new(); // Return empty tree to prevent recursion
+            }
+            visited.clear();
+        }
+
+        // Build parent-child relationships
+        let folder_ids: Vec<String> = folder_map.keys().cloned().collect();
+        
+        for folder_id in folder_ids {
+            let should_move = if let Some(folder) = folder_map.get(&folder_id) {
+                if let Some(parent_id) = &folder.folder.parent_id {
+                    folder_map.contains_key(parent_id)
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if should_move {
+                if let Some(folder_with_children) = folder_map.remove(&folder_id) {
+                    if let Some(parent_id) = &folder_with_children.folder.parent_id {
+                        if let Some(parent) = folder_map.get_mut(parent_id) {
+                            parent.children.push(folder_with_children);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Remaining folders in map are root folders
+        let mut root_folders: Vec<FolderWithChildren> = folder_map.into_values().collect();
+        
+        // Sort root folders by name
+        root_folders.sort_by(|a, b| a.folder.name.cmp(&b.folder.name));
+        
+        // Sort children recursively
+        Self::sort_children_recursive(&mut root_folders);
+        
+        root_folders
+    }
+
+    fn has_circular_reference(
+        folder_map: &HashMap<String, FolderWithChildren>,
+        start_id: &str,
+        visited: &mut std::collections::HashSet<String>
+    ) -> bool {
+        if visited.contains(start_id) {
+            return true; // Circular reference found
+        }
+        
+        if let Some(folder) = folder_map.get(start_id) {
+            if let Some(parent_id) = &folder.folder.parent_id {
+                visited.insert(start_id.to_string());
+                let result = Self::has_circular_reference(folder_map, parent_id, visited);
+                visited.remove(start_id);
+                return result;
+            }
+        }
+        
+        false
+    }
+
+    fn sort_children_recursive(folders: &mut [FolderWithChildren]) {
+        for folder in folders {
+            folder.children.sort_by(|a, b| a.folder.name.cmp(&b.folder.name));
+            Self::sort_children_recursive(&mut folder.children);
+        }
+    }
+}
+
+/// Folder with children for tree structure
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FolderWithChildren {
+    pub folder: Folder,
+    pub children: Vec<FolderWithChildren>,
 }

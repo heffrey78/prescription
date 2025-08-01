@@ -102,18 +102,6 @@ body {
     @apply focus:border-primary-500 focus:ring-primary-500/20;
   }
 
-  /* Button styles */
-  .btn-primary {
-    @apply bg-primary-600 hover:bg-primary-700 text-white border-transparent;
-    @apply focus:ring-primary-500/20 disabled:bg-surface-300 disabled:text-surface-500;
-  }
-
-  .btn-secondary {
-    @apply bg-white dark:bg-surface-700 text-surface-900 dark:text-surface-100;
-    @apply border-surface-300 dark:border-surface-600 hover:bg-surface-50 dark:hover:bg-surface-600;
-    @apply focus:ring-primary-500/20;
-  }
-
   /* Card styles */
   .card {
     @apply bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700;
@@ -129,4 +117,5 @@ body {
   .nav-item.active {
     @apply text-primary-600 dark:text-primary-400;
   }
+
 }

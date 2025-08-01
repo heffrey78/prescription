@@ -327,7 +327,7 @@ mod tests {
         
         let query = SearchQuery {
             query: "test".to_string(),
-            mode: super::SearchMode::Hybrid,
+            mode: crate::search::SearchMode::Hybrid,
             limit: 10,
             offset: 0,
             filters: None,

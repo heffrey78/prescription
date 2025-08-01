@@ -2,10 +2,14 @@
   import '../app.css';
   import AppLayout from '$lib/components/AppLayout.svelte';
   import { onMount } from 'svelte';
+  import { initializeAutoSave } from '$lib/stores/autosave';
   
   // Initialize theme system on mount
   onMount(() => {
     // Theme initialization is handled in the theme store
+    
+    // Initialize auto-save system
+    initializeAutoSave();
   });
 </script>
 

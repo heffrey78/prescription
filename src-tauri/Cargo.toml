@@ -34,3 +34,6 @@ async-trait = "0.1"
 futures = "0.3"
 thiserror = "2.0.12"
 ollama-rs = { version = "0.2", features = ["stream"] }
+rand = "0.8"
+rayon = "1.8"
+tokio-stream = "0.1"

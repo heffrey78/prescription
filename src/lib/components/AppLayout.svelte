@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { page } from '$app/stores';
   import ThemeToggle from './ThemeToggle.svelte';
   import { theme, isDark } from '$lib/stores/theme';
   
@@ -9,18 +10,14 @@
   // Navigation items
   const navItems = [
     { href: '/', label: 'Entries', icon: '📝' },
+    { href: '/favorites', label: 'Favorites', icon: '⭐' },
     { href: '/search', label: 'Search', icon: '🔍' },
     { href: '/tags', label: 'Tags', icon: '🏷️' },
     { href: '/ai', label: 'AI Chat', icon: '🤖' },
     { href: '/settings', label: 'Settings', icon: '⚙️' }
   ];
   
-  let currentPath = '/';
-  
-  onMount(() => {
-    // In a real app, this would be from $page.url.pathname
-    currentPath = window.location.pathname;
-  });
+  $: currentPath = $page.url.pathname;
 </script>
 
 <div class="app-layout">

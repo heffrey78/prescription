@@ -50,13 +50,145 @@ pub async fn get_search_facets(
 pub async fn search_health_check(
     search_service: State<'_, SearchServiceState>,
 ) -> Result<bool, String> {
-    // Simple health check - try to get suggestions
     let service = search_service.lock().await;
-    match service.suggest("test", 1).await {
-        Ok(_) => Ok(true),
-        Err(e) => {
-            log::warn!("Search service health check failed: {}", e);
-            Ok(false) // Return false but don't error - search might be partially working
-        }
-    }
+    Ok(service.health_check().await)
+}
+
+/// Get search cache statistics
+#[tauri::command]
+pub async fn get_search_cache_stats(
+    search_service: State<'_, SearchServiceState>,
+) -> Result<crate::search::cache::SearchCacheStats, String> {
+    let service = search_service.lock().await;
+    Ok(service.get_cache_stats().await)
+}
+
+/// Clear search cache
+#[tauri::command]
+pub async fn clear_search_cache(
+    search_service: State<'_, SearchServiceState>,
+) -> Result<(), String> {
+    let service = search_service.lock().await;
+    service.clear_cache().await;
+    Ok(())
+}
+
+/// Cleanup expired cache entries
+#[tauri::command]
+pub async fn cleanup_search_cache(
+    search_service: State<'_, SearchServiceState>,
+) -> Result<usize, String> {
+    let service = search_service.lock().await;
+    Ok(service.cleanup_cache().await)
+}
+
+/// Get comprehensive performance metrics
+#[tauri::command]
+pub async fn get_search_performance_metrics(
+    search_service: State<'_, SearchServiceState>,
+) -> Result<crate::search::monitoring::SearchPerformanceMetrics, String> {
+    let service = search_service.lock().await;
+    Ok(service.get_performance_metrics().await)
+}
+
+/// Get performance report
+#[tauri::command]
+pub async fn get_search_performance_report(
+    search_service: State<'_, SearchServiceState>,
+) -> Result<String, String> {
+    let service = search_service.lock().await;
+    Ok(service.get_performance_report().await)
+}
+
+/// Get slow queries for optimization
+#[tauri::command]
+pub async fn get_slow_search_queries(
+    search_service: State<'_, SearchServiceState>,
+    limit: usize,
+) -> Result<Vec<crate::search::monitoring::SlowQueryRecord>, String> {
+    let service = search_service.lock().await;
+    Ok(service.get_slow_queries(limit).await)
+}
+
+/// Get popular queries for analytics
+#[tauri::command]
+pub async fn get_popular_search_queries(
+    search_service: State<'_, SearchServiceState>,
+    limit: usize,
+) -> Result<Vec<(String, u64)>, String> {
+    let service = search_service.lock().await;
+    Ok(service.get_popular_queries(limit).await)
+}
+
+/// Queue entry for background indexing
+#[tauri::command]
+pub async fn queue_entry_for_indexing(
+    search_service: State<'_, SearchServiceState>,
+    entry_id: String,
+    content: String,
+    title: String,
+    tags: Vec<String>,
+    word_count: Option<i32>,
+) -> Result<String, String> {
+    let service = search_service.lock().await;
+    service.queue_entry_indexing(entry_id, content, title, tags, word_count)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Queue entry removal from indexes
+#[tauri::command]
+pub async fn queue_entry_for_removal(
+    search_service: State<'_, SearchServiceState>,
+    entry_id: String,
+) -> Result<String, String> {
+    let service = search_service.lock().await;
+    service.queue_entry_removal(entry_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Queue entry update in indexes
+#[tauri::command]
+pub async fn queue_entry_for_update(
+    search_service: State<'_, SearchServiceState>,
+    entry_id: String,
+    content: String,
+    title: String,
+    tags: Vec<String>,
+    word_count: Option<i32>,
+) -> Result<String, String> {
+    let service = search_service.lock().await;
+    service.queue_entry_update(entry_id, content, title, tags, word_count)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Get background indexing statistics
+#[tauri::command]
+pub async fn get_indexing_stats(
+    search_service: State<'_, SearchServiceState>,
+) -> Result<crate::search::background::BackgroundIndexingStats, String> {
+    let service = search_service.lock().await;
+    Ok(service.get_indexing_stats().await)
+}
+
+/// Get indexing task status
+#[tauri::command]
+pub async fn get_indexing_task_status(
+    search_service: State<'_, SearchServiceState>,
+    task_id: String,
+) -> Result<Option<crate::search::background::TaskStatus>, String> {
+    let service = search_service.lock().await;
+    Ok(service.get_task_status(&task_id).await)
+}
+
+/// Clear indexing queue
+#[tauri::command]
+pub async fn clear_indexing_queue(
+    search_service: State<'_, SearchServiceState>,
+) -> Result<(), String> {
+    let service = search_service.lock().await;
+    service.clear_indexing_queue().await;
+    Ok(())
 }

@@ -25,8 +25,10 @@
   }
 </script>
 
-<div class="relative" on:keydown={handleKeydown}>
+<!-- svelte-ignore a11y-no-noninteractive-element-interactions -->
+<div class="relative" on:keydown={handleKeydown} role="group">
   <button
+    type="button"
     class="theme-toggle-button"
     on:click={toggleDropdown}
     aria-label="Toggle theme"

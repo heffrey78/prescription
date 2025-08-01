@@ -2,11 +2,16 @@ mod database;
 mod commands;
 mod ai;
 mod search;
+mod vector;
+mod platform;
+mod privacy;
 
 use database::initialize_database;
 use commands::*;
 use ai::AIService;
 use search::SearchService;
+use platform::PlatformConfig;
+use privacy::{initialize_privacy_manager, PrivacyConfig};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tauri::Manager;
@@ -25,17 +30,39 @@ pub fn run() {
         )?;
       }
 
-      // Get app data directory and initialize database
-      let app_data_dir = app
-        .path()
-        .app_data_dir()
-        .expect("Failed to get app data directory");
-
-      let database_path = app_data_dir.join("prescription.db");
+      // Initialize platform configuration
+      let platform_config = PlatformConfig::new();
+      if let Err(e) = platform_config.ensure_directories() {
+        log::error!("Failed to create platform directories: {}", e);
+        return Err(Box::new(e).into());
+      }
+      
+      // Use platform-specific database path
+      let database_path = std::path::PathBuf::from(platform_config.database_path());
+      log::info!("Database path: {}", database_path.display());
       let app_handle = app.handle().clone();
       
-      // Initialize AI service
-      match AIService::new(None) {
+      // Store platform config in app state
+      app.manage(Arc::new(platform_config.clone()));
+      
+      // Initialize privacy manager with strict local-only enforcement
+      tauri::async_runtime::spawn(async {
+        let privacy_config = PrivacyConfig {
+          enforce_local_only: true,
+          allow_optional_external: false,
+          enable_audit_logging: true,
+          audit_log_retention_days: 90,
+        };
+        
+        if let Err(e) = initialize_privacy_manager(Some(privacy_config)).await {
+          log::error!("Failed to initialize privacy manager: {}", e);
+        } else {
+          log::info!("Privacy manager initialized with local-only enforcement");
+        }
+      });
+      
+      // Initialize AI service with platform-specific Ollama host
+      match AIService::new(Some(platform_config.default_ollama_host.clone())) {
         Ok(ai_service) => {
           app.manage(Arc::new(ai_service));
           log::info!("AI service initialized");
@@ -47,10 +74,28 @@ pub fn run() {
       }
       
       tauri::async_runtime::spawn(async move {
-        match initialize_database(&database_path).await {
+        let mut db_path = database_path;
+        let mut pool_result = initialize_database(&db_path).await;
+        
+        // If primary database path fails, try fallback in current directory
+        if pool_result.is_err() {
+          log::warn!("Primary database path failed, trying fallback location");
+          db_path = std::path::PathBuf::from("./prescription_data/prescription.db");
+          
+          // Ensure fallback directory exists
+          if let Some(parent) = db_path.parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+              log::error!("Failed to create fallback directory: {}", e);
+            }
+          }
+          
+          pool_result = initialize_database(&db_path).await;
+        }
+        
+        match pool_result {
           Ok(pool) => {
             app_handle.manage(Arc::new(Mutex::new(pool.clone())));
-            log::info!("Database initialized successfully");
+            log::info!("Database initialized successfully at: {}", db_path.display());
             
             // Initialize search service
             match SearchService::new(pool).await {
@@ -65,7 +110,7 @@ pub fn run() {
             }
           }
           Err(e) => {
-            log::error!("Failed to initialize database: {}", e);
+            log::error!("Failed to initialize database at all locations: {}", e);
             std::process::exit(1);
           }
         }
@@ -80,11 +125,34 @@ pub fn run() {
       update_entry,
       delete_entry,
       search_entries,
+      get_recent_entries,
+      get_entries_content,
+      read_entry_content,
+      write_entry_content,
       create_tag,
       list_tags,
       add_tag_to_entry,
       get_entry_tags,
+      create_folder,
+      get_folder,
+      list_folders,
+      get_folder_tree,
+      update_folder,
+      delete_folder,
+      get_folder_entries,
+      move_entry_to_folder,
+      toggle_entry_favorite,
+      set_entry_favorite,
+      get_favorite_entries,
+      get_favorites_count,
       database_health_check,
+      schedule_entry_autosave,
+      flush_pending_saves,
+      check_database_integrity,
+      quick_integrity_check,
+      get_database_performance_report,
+      analyze_query_performance,
+      optimize_database_indexes,
       ai_health_check,
       ai_get_status,
       ai_list_models,
@@ -97,7 +165,34 @@ pub fn run() {
       search_content,
       get_search_suggestions,
       get_search_facets,
-      search_health_check
+      search_health_check,
+      get_search_cache_stats,
+      clear_search_cache,
+      cleanup_search_cache,
+      get_search_performance_metrics,
+      get_search_performance_report,
+      get_slow_search_queries,
+      get_popular_search_queries,
+      queue_entry_for_indexing,
+      queue_entry_for_removal,
+      queue_entry_for_update,
+      get_indexing_stats,
+      get_indexing_task_status,
+      clear_indexing_queue,
+      get_platform_info,
+      validate_file_path,
+      normalize_file_path,
+      get_platform_directories,
+      get_privacy_stats,
+      get_privacy_config,
+      update_privacy_config,
+      generate_privacy_report,
+      get_audit_log,
+      get_external_requests,
+      verify_local_data_sources,
+      cleanup_audit_log,
+      test_privacy_enforcement,
+      record_privacy_operation
     ])
     .run(tauri::generate_context!())
     .expect("error while running tauri application");

@@ -64,9 +64,7 @@ pub async fn ai_analyze_content(
     ai_service: State<'_, AIServiceState>,
     content: String,
 ) -> Result<ContentAnalysis, String> {
-    ai_service.analyze_content(&content)
-        .await
-        .map_err(|e| e.to_string())
+    Ok(ai_service.analyze_content(&content).await)
 }
 
 /// Set default chat model
